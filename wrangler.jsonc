@@ -16,7 +16,7 @@
     {
       "binding": "DB",
       "database_name": "trading-bot-metrics-db",
-      "database_id": "REPLACE_WITH_D1_ID",
+      "database_id": "0893f955-be06-494e-9566-c1f65b98d3a4",
       "migrations_dir": "migrations"
     }
   ]
