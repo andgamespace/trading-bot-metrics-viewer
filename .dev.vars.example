@@ -1,0 +1,21 @@
+# Local development secrets for `npm run dev`.
+# Copy this file to `.dev.vars` (it is gitignored) and adjust the values.
+
+# Required. Shared secret that RunPod training jobs use to push metrics.
+INGEST_API_KEY=dev-ingest-key-change-me
+
+# Required. Signs browser session tokens. Use a long random string in production.
+SESSION_SECRET=dev-session-secret-change-me
+
+# Optional. Enables "Sign in with Google" and Google Drive exports.
+# Create a Web OAuth client in Google Cloud Console and allow these origins:
+#   http://localhost:5173, http://localhost:8787,
+#   https://trading-bot-metrics-viewer.anshxc.workers.dev
+# GOOGLE_CLIENT_ID=1234567890-abcdefghijklmnop.apps.googleusercontent.com
+
+# Optional. Comma-separated allowlist of Google accounts allowed to sign in.
+# ALLOWED_EMAILS=you@example.com,teammate@example.com
+
+# Optional. Enables the "Continue in local dev mode" button.
+# Only honored when GOOGLE_CLIENT_ID is unset.
+DEV_BYPASS=1
