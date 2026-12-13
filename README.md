@@ -108,6 +108,14 @@ npx wrangler secret put ALLOWED_EMAILS
 npm run deploy
 ```
 
+The Cloudflare Workers Builds project for this repository is already configured with:
+
+- **Build command:** `npm run build`
+- **Deploy command:** `npx wrangler deploy`
+
+Pushes to `main` therefore build and deploy automatically; `npm run deploy` above is the manual
+equivalent.
+
 The Worker is deployed as `trading-bot-metrics-viewer` and served from
 `https://trading-bot-metrics-viewer.anshxc.workers.dev`.
 
@@ -187,7 +195,8 @@ Rules:
 
 - `run_id` is created on first sight and upserted afterwards. `run_meta` is optional on later
   calls; omitted fields keep their stored values.
-- `split` must be `train`, `val`, or `test` (or omitted).
+- `split` must be `train`, `val`, `test`, `eval`, or `paper` (or omitted). Use `eval` for
+  walk-forward validation rounds and `paper` for live/paper-trading rounds.
 - `timestamp` is epoch **milliseconds** and defaults to the server time.
 - Send `run_meta.status = "completed"` (or `failed`) in a final flush so the dashboard stops
   live-polling the run.
@@ -300,9 +309,9 @@ the frontend bundle.
 - **Live runs & metrics** polls `/api/runs` and the selected run's metrics every 5 seconds while a
   run is `running`. Filter runs by name/ID/model, then switch metric and split filters to inspect
   the sparkline and latest points. The table is capped at 200 recent points per poll.
-- **Export to Drive & prune DB** requests a `drive.file` token, pages every point through
-  `before_step`, uploads `<run>.json` and `<run>.csv` to Google Drive from the browser, and only
-  after both uploads succeed deletes the run from D1. The button is disabled until
+- **Export to Drive & prune DB** requests a `drive.file` token, pages every point through the
+  `before_id` cursor, uploads `<run>.json` and `<run>.csv` to Google Drive from the browser, and
+  only after both uploads succeed deletes the run from D1. The button is disabled until
   `GOOGLE_CLIENT_ID` is configured.
 - **Setup & README** renders this document inside the app.
 
@@ -322,7 +331,8 @@ the frontend bundle.
 
 - `idx_metrics_run_metric_step` keeps per-metric polling on the composite index, and each ingest
   request is a single D1 subrequest regardless of how many points it carries.
-- Keep flushes at 1,000 points or fewer and use `limit`/`before_step` when exporting large runs.
+- Keep flushes at 1,000 points or fewer and use `limit` plus the `before_step`/`before_id` cursors
+  when exporting large runs.
 - Static assets are served without invoking the Worker, so only `/api/*` traffic counts as Worker
   requests.
 

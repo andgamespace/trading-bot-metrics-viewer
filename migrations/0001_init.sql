@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS metrics (
 CREATE INDEX IF NOT EXISTS idx_metrics_run_metric_step
   ON metrics (run_id, metric_name, step);
 
--- Split filters (`?split=train|val|test`) scan by run + split.
+-- Split filters (`?split=train|val|test|eval|paper`) scan by run + split.
 CREATE INDEX IF NOT EXISTS idx_metrics_run_split_step
   ON metrics (run_id, split, step);
 

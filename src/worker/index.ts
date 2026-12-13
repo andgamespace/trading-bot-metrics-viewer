@@ -21,7 +21,9 @@ const MAX_POINTS_PER_INGEST = 1000;
 const RUNS_LIMIT = 50;
 const DEFAULT_METRICS_LIMIT = 500;
 const MAX_METRICS_LIMIT = 5000;
-const SPLITS = new Set(["train", "val", "test"]);
+const SPLIT_VALUES = ["train", "val", "test", "eval", "paper"] as const;
+const SPLITS: ReadonlySet<string> = new Set(SPLIT_VALUES);
+const SPLIT_HINT = SPLIT_VALUES.join(", ");
 const METRIC_NAME_PATTERN = /^[A-Za-z0-9_.:/-]{1,128}$/;
 
 interface RunRow {
@@ -350,7 +352,7 @@ async function handleGetMetrics(
   }
   const split = url.searchParams.get("split");
   if (split !== null && split !== "" && !SPLITS.has(split)) {
-    throw new HttpError(400, "split must be train, val, or test");
+    throw new HttpError(400, `split must be one of ${SPLIT_HINT}`);
   }
   const limit = clampInt(url.searchParams.get("limit"), DEFAULT_METRICS_LIMIT, 1, MAX_METRICS_LIMIT);
   const beforeStep = optionalQueryInt(url.searchParams.get("before_step"), "before_step");
@@ -516,11 +518,11 @@ function normalizePoint(input: unknown, index: number, now: number): NormalizedP
   let split: string | null = null;
   if (point.split !== undefined && point.split !== null && point.split !== "") {
     if (typeof point.split !== "string") {
-      throw new HttpError(400, `points[${index}].split must be one of train, val, test`);
+      throw new HttpError(400, `points[${index}].split must be one of ${SPLIT_HINT}`);
     }
     split = point.split.toLowerCase();
     if (!SPLITS.has(split)) {
-      throw new HttpError(400, `points[${index}].split must be one of train, val, test`);
+      throw new HttpError(400, `points[${index}].split must be one of ${SPLIT_HINT}`);
     }
   }
 

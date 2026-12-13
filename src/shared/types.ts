@@ -1,7 +1,7 @@
 // Types shared by the Worker API and the React client.
 // Keep this file free of DOM and Workers-runtime globals.
 
-export type MetricSplit = "train" | "val" | "test";
+export type MetricSplit = "train" | "val" | "test" | "eval" | "paper";
 
 export interface IngestPoint {
   step: number;

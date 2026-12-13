@@ -143,6 +143,8 @@ export function RunDetail({
                 <option value="train">train</option>
                 <option value="val">val</option>
                 <option value="test">test</option>
+                <option value="eval">eval</option>
+                <option value="paper">paper</option>
               </select>
             </label>
             <span className="muted small filter-note">
