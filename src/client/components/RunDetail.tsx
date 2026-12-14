@@ -8,6 +8,7 @@ import {
   formatNumber,
   formatStepRange,
   formatTimestamp,
+  formatUsd,
 } from "../lib/format";
 import { Sparkline } from "./Sparkline";
 import { StatusPill } from "./StatusPill";
@@ -99,6 +100,18 @@ export function RunDetail({
           <dt>Model</dt>
           <dd>{run.model_type ?? "—"}</dd>
         </div>
+        {run.stage && (
+          <div>
+            <dt>Stage</dt>
+            <dd>{run.stage}</dd>
+          </div>
+        )}
+        {run.remaining_balance_usd !== null && (
+          <div>
+            <dt>Balance</dt>
+            <dd>{formatUsd(run.remaining_balance_usd)}</dd>
+          </div>
+        )}
         <div>
           <dt>Points</dt>
           <dd>{run.metric_count.toLocaleString()}</dd>

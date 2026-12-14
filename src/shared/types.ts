@@ -3,19 +3,31 @@
 
 export type MetricSplit = "train" | "val" | "test" | "eval" | "paper";
 
+/** Canonical run lifecycle states accepted by `POST /api/ingest`. */
+export type RunStatus = "running" | "completed" | "failed" | "pruned" | "rejected";
+
+/**
+ * One metric sample. `value`/`ts` are the canonical field names emitted by the
+ * Python tracking hook (`ml_train/tracking.py`); `metric_value`/`timestamp` are
+ * the legacy names and stay supported.
+ */
 export interface IngestPoint {
   step: number;
   epoch?: number | null;
   split?: MetricSplit | null;
   metric_name: string;
-  metric_value: number;
+  value?: number;
+  ts?: number;
+  metric_value?: number;
   timestamp?: number;
 }
 
 export interface RunMeta {
   name?: string;
+  stage?: string;
   model_type?: string;
-  status?: string;
+  status?: RunStatus | string;
+  remaining_balance_usd?: number | string;
   started_at?: number;
   ended_at?: number;
   config_json?: string | Record<string, unknown>;
@@ -25,6 +37,8 @@ export interface IngestPayload {
   run_id: string;
   run_meta?: RunMeta;
   points: IngestPoint[];
+  /** Legacy duplicate of `run_meta.remaining_balance_usd`; either is accepted. */
+  remaining_balance_usd?: number;
 }
 
 export interface IngestResponse {
@@ -55,10 +69,12 @@ export interface MetricSummary {
 export interface RunSummary {
   id: string;
   name: string | null;
+  stage: string | null;
   model_type: string | null;
   status: string | null;
   started_at: number | null;
   ended_at: number | null;
+  remaining_balance_usd: number | null;
   metric_count: number;
   last_timestamp: number | null;
   metrics: MetricSummary[];

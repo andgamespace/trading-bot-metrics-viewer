@@ -28,6 +28,15 @@ export function formatNumber(value: number | null | undefined): string {
   return value.toLocaleString(undefined, { maximumFractionDigits: 6 });
 }
 
+export function formatUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return value.toLocaleString(undefined, {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 2,
+  });
+}
+
 export function formatStepRange(metrics: MetricSummary[]): string {
   if (metrics.length === 0) return "—";
   let min = metrics[0].min_step;

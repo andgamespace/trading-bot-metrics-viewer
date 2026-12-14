@@ -53,7 +53,7 @@ export function RunsPanel({
     const needle = query.trim().toLowerCase();
     if (!needle) return runs;
     return runs.filter((run) =>
-      [run.name ?? "", run.id, run.model_type ?? "", run.status ?? ""]
+      [run.name ?? "", run.id, run.stage ?? "", run.model_type ?? "", run.status ?? ""]
         .join(" ")
         .toLowerCase()
         .includes(needle),
@@ -147,7 +147,10 @@ export function RunsPanel({
                       <div className="run-name">{run.name ?? run.id}</div>
                       <div className="run-id mono">{run.id}</div>
                     </td>
-                    <td>{run.model_type ?? "—"}</td>
+                    <td>
+                      <div>{run.model_type ?? "—"}</div>
+                      {run.stage ? <div className="muted small">{run.stage}</div> : null}
+                    </td>
                     <td>
                       <StatusPill status={run.status} />
                     </td>

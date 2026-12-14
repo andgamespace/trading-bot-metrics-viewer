@@ -3,6 +3,7 @@ import type { AuthMethod, AuthResponse, SessionUser } from "../shared/types";
 
 const SESSION_TTL_SECONDS = 12 * 60 * 60;
 const MIN_SECRET_LENGTH = 8;
+const AUTH_CONFIG_ERROR = "Server auth secret not configured";
 const encoder = new TextEncoder();
 
 interface SessionClaims {
@@ -34,13 +35,28 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/**
+ * Validates the two secrets needed to issue browser sessions. Trims both values
+ * first so a key pasted into `wrangler secret put` with a trailing newline still
+ * works. Returns the normalised values for callers that compare keys.
+ */
+export function requireAuthSecrets(env: Env): { ingestKey: string; sessionSecret: string } {
+  const ingestKey = env.INGEST_API_KEY?.trim() ?? "";
+  const sessionSecret = env.SESSION_SECRET?.trim() ?? "";
+  if (!ingestKey || sessionSecret.length < MIN_SECRET_LENGTH) {
+    throw new HttpError(500, AUTH_CONFIG_ERROR);
+  }
+  return { ingestKey, sessionSecret };
+}
+
 export function requireIngestKey(request: Request, env: Env): void {
-  if (!env.INGEST_API_KEY) {
-    throw new HttpError(503, "Ingest is not configured (INGEST_API_KEY is missing)");
+  const configuredKey = env.INGEST_API_KEY?.trim() ?? "";
+  if (!configuredKey) {
+    throw new HttpError(500, AUTH_CONFIG_ERROR);
   }
   const header = request.headers.get("authorization") ?? "";
   const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
-  if (!token || !timingSafeEqual(token, env.INGEST_API_KEY)) {
+  if (!token || !timingSafeEqual(token, configuredKey)) {
     throw new HttpError(401, "Invalid ingest API key");
   }
 }
@@ -48,7 +64,7 @@ export function requireIngestKey(request: Request, env: Env): void {
 export async function signSession(env: Env, user: SessionUser): Promise<AuthResponse> {
   const secret = resolveSessionSecret(env);
   if (!secret) {
-    throw new HttpError(503, "Sessions are not configured (set SESSION_SECRET)");
+    throw new HttpError(500, AUTH_CONFIG_ERROR);
   }
 
   const issuedAt = Math.floor(Date.now() / 1000);
@@ -111,6 +127,9 @@ export async function verifySession(request: Request, env: Env): Promise<Session
 }
 
 export async function requireSession(request: Request, env: Env): Promise<SessionUser> {
+  if (!resolveSessionSecret(env)) {
+    throw new HttpError(500, AUTH_CONFIG_ERROR);
+  }
   const user = await verifySession(request, env);
   if (!user) throw new HttpError(401, "Authentication required");
   return user;
@@ -159,7 +178,10 @@ export async function verifyGoogleCredential(env: Env, credential: string): Prom
 }
 
 function resolveSessionSecret(env: Env): string | null {
-  const secret = env.SESSION_SECRET?.trim() || env.INGEST_API_KEY?.trim() || "";
+  // Deliberately no INGEST_API_KEY fallback: rotating the ingest key must never
+  // silently invalidate (or forge) browser sessions, and a missing secret is a
+  // configuration error the API reports rather than a silent 401.
+  const secret = env.SESSION_SECRET?.trim() ?? "";
   return secret.length >= MIN_SECRET_LENGTH ? secret : null;
 }
 

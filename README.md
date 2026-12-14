@@ -12,7 +12,7 @@ Production: <https://trading-bot-metrics-viewer.anshxc.workers.dev>
 | API | Cloudflare Worker (`src/worker/index.ts`) |
 | Storage | Cloudflare D1 (SQLite) |
 | Hosting | Workers Static Assets (`./dist`) with SPA fallback |
-| Auth | Google Identity Services ID tokens or ingest API key, exchanged for a signed 12h session |
+| Auth | Ingest API key (primary) or Google Identity Services ID token, exchanged for a signed 12h session |
 | Export | Google Drive `drive.file` scope, uploaded directly from the browser |
 
 ## Architecture
@@ -61,9 +61,10 @@ npm run dev
 - `wrangler dev` on <http://127.0.0.1:8787> — the Worker, local D1 and the built assets.
 - `vite` on <http://localhost:5173> — the SPA with HMR, proxying `/api` to Wrangler.
 
-Open <http://localhost:5173>. On a fresh `.dev.vars` you can click **Continue in local dev mode**
-(the bypass only exists while `GOOGLE_CLIENT_ID` is unset), or sign in with the `INGEST_API_KEY`
-value from `.dev.vars`.
+Open <http://localhost:5173>. The **Ingest API key** form is the primary sign-in method — paste the
+`INGEST_API_KEY` value from `.dev.vars`. On a fresh `.dev.vars` you can also click **Continue in
+local dev mode** (the bypass only exists while `GOOGLE_CLIENT_ID` is unset). Google sign-in appears
+as a secondary button only when `GOOGLE_CLIENT_ID` is configured.
 
 ## npm scripts
 
@@ -144,7 +145,7 @@ All responses are JSON. Session-protected endpoints expect
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `POST` | `/api/ingest` | `INGEST_API_KEY` | Insert up to 1,000 metric points in one D1 batch |
+| `POST` | `/api/ingest` | `INGEST_API_KEY` | Insert up to 1,000 points (`value`/`ts`, stage, balance) in one D1 batch |
 | `POST` | `/api/auth/key` | none | `{ "apiKey": "..." }` → session token |
 | `POST` | `/api/auth/google` | none | `{ "credential": "<ID token>" }` → session token |
 | `POST` | `/api/auth/dev` | none | Local bypass (requires `DEV_BYPASS=1` and no Google client ID) |
@@ -160,32 +161,27 @@ cursor so runs with many points sharing a step are downloaded completely.
 
 ### Ingest payload
 
+This is the shared live-streaming contract used by
+`backtest-engine-reusable-rust/ml-train/src/ml_train/tracking.py`:
+
 ```json
 {
-  "run_id": "ppo-2026-12-13-001",
+  "run_id": "42",
   "run_meta": {
     "name": "PPO BTC/USDT 5m",
-    "model_type": "PPO",
+    "stage": "coarse_search",
+    "model_type": "ppo",
     "status": "running",
-    "started_at": 1765660000000,
-    "config_json": { "learning_rate": 0.0003, "batch_size": 256 }
+    "remaining_balance_usd": 3.54
   },
   "points": [
     {
-      "step": 100,
+      "step": 1,
       "epoch": 1,
+      "metric_name": "train_loss",
+      "value": 0.42,
       "split": "train",
-      "metric_name": "loss",
-      "metric_value": 0.4213,
-      "timestamp": 1765660000000
-    },
-    {
-      "step": 100,
-      "epoch": 1,
-      "split": "val",
-      "metric_name": "sharpe",
-      "metric_value": 1.87,
-      "timestamp": 1765660000000
+      "ts": 1765700000000
     }
   ]
 }
@@ -193,11 +189,23 @@ cursor so runs with many points sharing a step are downloaded completely.
 
 Rules:
 
+- `points[].value` and `points[].ts` are the canonical field names. The legacy `metric_value` /
+  `timestamp` names are still accepted; if both are present the legacy field wins.
+- `ts`/`timestamp` is epoch **milliseconds** and defaults to the server time. `step` and `epoch`
+  are non-negative integers.
+- `run_meta.status` is normalized case-insensitively to `running`, `completed`, `failed`,
+  `pruned`, or `rejected`. The engine's `PROMOTED` maps to `completed`; any other value is a
+  `400`.
 - `run_id` is created on first sight and upserted afterwards. `run_meta` is optional on later
-  calls; omitted fields keep their stored values.
+  calls; omitted fields keep their stored values. `stage` and `remaining_balance_usd` are stored
+  and shown in the dashboard; the balance may also be sent at the top level of the payload.
+- A status-only flush is allowed (`"points": []` plus `run_meta`), so the final `completed` /
+  `failed` update does not need a synthetic metric.
 - `split` must be `train`, `val`, `test`, `eval`, or `paper` (or omitted). Use `eval` for
   walk-forward validation rounds and `paper` for live/paper-trading rounds.
-- `timestamp` is epoch **milliseconds** and defaults to the server time.
+- `run_meta.timestamp` may be an ISO-8601 string (the engine sends one); it is used as the run's
+  start time when `started_at` is absent. Terminal statuses set `ended_at` to the server time when
+  it is not supplied.
 - Send `run_meta.status = "completed"` (or `failed`) in a final flush so the dashboard stops
   live-polling the run.
 - Maximum 1,000 points per request. Flush at least that often.
@@ -214,13 +222,15 @@ curl -X POST https://trading-bot-metrics-viewer.anshxc.workers.dev/api/ingest \
     "run_id": "ppo-2026-12-13-001",
     "run_meta": {
       "name": "PPO BTC/USDT 5m",
+      "stage": "coarse_search",
       "model_type": "PPO",
       "status": "running",
+      "remaining_balance_usd": 3.54,
       "config_json": {"learning_rate": 0.0003, "batch_size": 256}
     },
     "points": [
-      {"step": 100, "epoch": 1, "split": "train", "metric_name": "loss", "metric_value": 0.4213},
-      {"step": 100, "epoch": 1, "split": "val", "metric_name": "sharpe", "metric_value": 1.87}
+      {"step": 100, "epoch": 1, "split": "train", "metric_name": "loss", "value": 0.4213},
+      {"step": 100, "epoch": 1, "split": "val", "metric_name": "sharpe", "value": 1.87}
     ]
   }'
 ```
@@ -247,15 +257,15 @@ class MetricsStreamer:
         self.batch_size = batch_size
         self.buffer = []
 
-    def log(self, step, metric_name, metric_value, *, epoch=None, split=None):
+    def log(self, step, metric_name, value, *, epoch=None, split=None):
         self.buffer.append(
             {
                 "step": int(step),
                 "epoch": None if epoch is None else int(epoch),
                 "split": split,
                 "metric_name": metric_name,
-                "metric_value": float(metric_value),
-                "timestamp": int(time.time() * 1000),
+                "value": float(value),
+                "ts": int(time.time() * 1000),
             }
         )
         if len(self.buffer) >= self.batch_size:
@@ -285,7 +295,9 @@ streamer = MetricsStreamer(batch_size=100)
 streamer.flush(
     run_meta={
         "name": "PPO BTC/USDT 5m",
+        "stage": "coarse_search",
         "model_type": "PPO",
+        "remaining_balance_usd": 3.54,
         "started_at": int(time.time() * 1000),
         "config_json": {"learning_rate": 3e-4, "batch_size": 256},
     }
@@ -307,8 +319,8 @@ the frontend bundle.
 ## Dashboard
 
 - **Live runs & metrics** polls `/api/runs` and the selected run's metrics every 5 seconds while a
-  run is `running`. Filter runs by name/ID/model, then switch metric and split filters to inspect
-  the sparkline and latest points. The table is capped at 200 recent points per poll.
+  run is `running`. Filter runs by name/ID/stage/model, then switch metric and split filters to
+  inspect the sparkline and latest points. The table is capped at 200 recent points per poll.
 - **Export to Drive & prune DB** requests a `drive.file` token, pages every point through the
   `before_id` cursor, uploads `<run>.json` and `<run>.csv` to Google Drive from the browser, and
   only after both uploads succeed deletes the run from D1. The button is disabled until
@@ -318,7 +330,11 @@ the frontend bundle.
 ## Security notes
 
 - The ingest key is compared in constant time and is never stored in the browser; the login form
-  exchanges it for an HMAC-signed session token valid for 12 hours.
+  exchanges it for an HMAC-signed session token valid for 12 hours. Both `INGEST_API_KEY` and
+  `SESSION_SECRET` are trimmed before comparison/signing, so a secret pasted with a trailing
+  newline still works.
+- If either secret is missing, auth endpoints return `500 {"error":"Server auth secret not
+  configured"}` instead of a generic failure.
 - Google ID tokens are verified server-side; set `ALLOWED_EMAILS` to restrict who can open the
   dashboard.
 - The dev bypass requires both `DEV_BYPASS=1` and an unset `GOOGLE_CLIENT_ID`. Production should

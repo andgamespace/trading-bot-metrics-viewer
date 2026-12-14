@@ -1,5 +1,6 @@
 import { fail, HttpError, json } from "./http";
 import {
+  requireAuthSecrets,
   requireIngestKey,
   requireSession,
   signSession,
@@ -12,6 +13,7 @@ import type {
   MetricsResponse,
   MetricSummary,
   PublicConfig,
+  RunStatus,
   RunSummary,
   RunsResponse,
 } from "../shared/types";
@@ -21,18 +23,25 @@ const MAX_POINTS_PER_INGEST = 1000;
 const RUNS_LIMIT = 50;
 const DEFAULT_METRICS_LIMIT = 500;
 const MAX_METRICS_LIMIT = 5000;
+const MAX_TIMESTAMP_MS = 8.64e15;
 const SPLIT_VALUES = ["train", "val", "test", "eval", "paper"] as const;
 const SPLITS: ReadonlySet<string> = new Set(SPLIT_VALUES);
 const SPLIT_HINT = SPLIT_VALUES.join(", ");
+const RUN_STATUS_VALUES = ["running", "completed", "failed", "pruned", "rejected"] as const;
+const RUN_STATUSES: ReadonlySet<string> = new Set(RUN_STATUS_VALUES);
+const RUN_STATUS_HINT = RUN_STATUS_VALUES.join(", ");
+const RUN_STATUS_ALIASES: Readonly<Record<string, RunStatus>> = { promoted: "completed" };
 const METRIC_NAME_PATTERN = /^[A-Za-z0-9_.:/-]{1,128}$/;
 
 interface RunRow {
   id: string;
   name: string | null;
+  stage: string | null;
   model_type: string | null;
   status: string | null;
   started_at: number | null;
   ended_at: number | null;
+  remaining_balance_usd: number | null;
 }
 
 interface MetricAggRow {
@@ -116,13 +125,14 @@ function handleConfig(env: Env): Response {
 }
 
 async function handleKeyLogin(request: Request, env: Env): Promise<Response> {
+  // Report missing secrets as a configuration error before touching the body, so
+  // an operator sees "Server auth secret not configured" instead of "Invalid key".
+  const { ingestKey } = requireAuthSecrets(env);
+
   const body = await readJson<{ apiKey?: unknown }>(request);
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
   if (!apiKey) throw new HttpError(400, "apiKey is required");
-  if (!env.INGEST_API_KEY) {
-    throw new HttpError(503, "API key sign-in is not configured (INGEST_API_KEY is missing)");
-  }
-  if (!timingSafeEqual(apiKey, env.INGEST_API_KEY)) {
+  if (!timingSafeEqual(apiKey, ingestKey)) {
     throw new HttpError(401, "Invalid API key");
   }
   const session = await signSession(env, { sub: "api-key", name: "API key session", method: "api-key" });
@@ -149,15 +159,17 @@ async function handleDevLogin(env: Env): Promise<Response> {
 }
 
 const RUN_UPSERT_SQL = `
-  INSERT INTO runs (id, name, model_type, status, started_at, ended_at, config_json)
-  VALUES (?1, COALESCE(?2, ?1), ?3, COALESCE(?4, 'running'), COALESCE(?5, ?8), ?6, ?7)
+  INSERT INTO runs (id, name, stage, model_type, status, started_at, ended_at, remaining_balance_usd, config_json)
+  VALUES (?1, COALESCE(?2, ?1), ?3, ?4, COALESCE(?5, 'running'), COALESCE(?6, ?9), ?7, ?8, ?10)
   ON CONFLICT(id) DO UPDATE SET
     name = COALESCE(?2, runs.name),
-    model_type = COALESCE(?3, runs.model_type),
-    status = COALESCE(?4, runs.status),
-    started_at = COALESCE(runs.started_at, ?5),
-    ended_at = COALESCE(?6, runs.ended_at),
-    config_json = COALESCE(?7, runs.config_json)
+    stage = COALESCE(?3, runs.stage),
+    model_type = COALESCE(?4, runs.model_type),
+    status = COALESCE(?5, runs.status),
+    started_at = COALESCE(runs.started_at, ?6),
+    ended_at = COALESCE(?7, runs.ended_at),
+    remaining_balance_usd = COALESCE(?8, runs.remaining_balance_usd),
+    config_json = COALESCE(?10, runs.config_json)
 `;
 
 const METRIC_INSERT_SQL = `
@@ -167,10 +179,12 @@ const METRIC_INSERT_SQL = `
 
 interface NormalizedRunMeta {
   name: string | null;
+  stage: string | null;
   model_type: string | null;
-  status: string | null;
+  status: RunStatus | null;
   started_at: number | null;
   ended_at: number | null;
+  remaining_balance_usd: number | null;
   config_json: string | null;
 }
 
@@ -186,13 +200,18 @@ interface NormalizedPoint {
 async function handleIngest(request: Request, env: Env): Promise<Response> {
   requireIngestKey(request, env);
 
-  const body = await readJson<{ run_id?: unknown; run_meta?: unknown; points?: unknown }>(request);
+  const body = await readJson<{
+    run_id?: unknown;
+    run_meta?: unknown;
+    points?: unknown;
+    remaining_balance_usd?: unknown;
+  }>(request);
   const runId = typeof body.run_id === "string" ? body.run_id.trim() : "";
   if (!runId || runId.length > 128) {
     throw new HttpError(400, "run_id must be a non-empty string of at most 128 characters");
   }
-  if (!Array.isArray(body.points) || body.points.length === 0) {
-    throw new HttpError(400, "points must be a non-empty array");
+  if (!Array.isArray(body.points)) {
+    throw new HttpError(400, "points must be an array");
   }
   if (body.points.length > MAX_POINTS_PER_INGEST) {
     throw new HttpError(
@@ -200,21 +219,29 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
       `Too many points in one request (max ${MAX_POINTS_PER_INGEST}); flush more often`,
     );
   }
+  if (body.points.length === 0 && !isPlainObject(body.run_meta)) {
+    throw new HttpError(
+      400,
+      "points must be a non-empty array (or send run_meta for a status-only update)",
+    );
+  }
 
   const now = Date.now();
-  const meta = normalizeRunMeta(body.run_meta);
+  const meta = normalizeRunMeta(body.run_meta, body.remaining_balance_usd, now);
   const points = body.points.map((point, index) => normalizePoint(point, index, now));
 
   const statements: D1PreparedStatement[] = [
     env.DB.prepare(RUN_UPSERT_SQL).bind(
       runId,
       meta.name,
+      meta.stage,
       meta.model_type,
       meta.status,
       meta.started_at,
       meta.ended_at,
-      meta.config_json,
+      meta.remaining_balance_usd,
       now,
+      meta.config_json,
     ),
   ];
   for (const point of points) {
@@ -241,7 +268,7 @@ async function handleListRuns(request: Request, env: Env): Promise<Response> {
   await requireSession(request, env);
 
   const runsResult = await env.DB.prepare(
-    `SELECT id, name, model_type, status, started_at, ended_at
+    `SELECT id, name, stage, model_type, status, started_at, ended_at, remaining_balance_usd
        FROM runs
       ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, COALESCE(started_at, 0) DESC
       LIMIT ?1`,
@@ -318,10 +345,13 @@ async function handleListRuns(request: Request, env: Env): Promise<Response> {
     return {
       id: row.id,
       name: row.name,
+      stage: row.stage,
       model_type: row.model_type,
       status: row.status,
       started_at: row.started_at,
       ended_at: row.ended_at,
+      remaining_balance_usd:
+        row.remaining_balance_usd === null ? null : Number(row.remaining_balance_usd),
       metric_count: metricCount,
       last_timestamp: lastTimestamp,
       metrics,
@@ -458,20 +488,31 @@ async function readJson<T>(request: Request): Promise<T> {
   }
 }
 
-function normalizeRunMeta(input: unknown): NormalizedRunMeta {
+function normalizeRunMeta(
+  input: unknown,
+  fallbackBalance: unknown,
+  now: number,
+): NormalizedRunMeta {
   const empty: NormalizedRunMeta = {
     name: null,
+    stage: null,
     model_type: null,
     status: null,
     started_at: null,
     ended_at: null,
+    remaining_balance_usd: null,
     config_json: null,
   };
-  if (input === undefined || input === null) return empty;
-  if (typeof input !== "object" || Array.isArray(input)) {
+  if (input === undefined || input === null) {
+    return {
+      ...empty,
+      remaining_balance_usd: optionalNumber(fallbackBalance, "remaining_balance_usd"),
+    };
+  }
+  if (!isPlainObject(input)) {
     throw new HttpError(400, "run_meta must be an object");
   }
-  const meta = input as Record<string, unknown>;
+  const meta = input;
   let configJson: string | null = null;
   if (meta.config_json !== undefined && meta.config_json !== null) {
     configJson =
@@ -480,21 +521,45 @@ function normalizeRunMeta(input: unknown): NormalizedRunMeta {
       throw new HttpError(413, "run_meta.config_json is too large (max 100 KB)");
     }
   }
+
+  const status = normalizeRunStatus(meta.status);
+  // The Python tracking hook sends an ISO-8601 `run_meta.timestamp`; use it as
+  // the first-seen start time so live runs appear with a real clock.
+  const startedAt =
+    optionalInt(meta.started_at, "run_meta.started_at") ?? parseIsoTimestamp(meta.timestamp);
+  const endedAt =
+    optionalInt(meta.ended_at, "run_meta.ended_at") ??
+    (status !== null && status !== "running" ? now : null);
+
   return {
     name: optionalString(meta.name, "run_meta.name", 200),
+    stage: optionalString(meta.stage, "run_meta.stage", 128),
     model_type: optionalString(meta.model_type, "run_meta.model_type", 64),
-    status: optionalString(meta.status, "run_meta.status", 32),
-    started_at: optionalInt(meta.started_at, "run_meta.started_at"),
-    ended_at: optionalInt(meta.ended_at, "run_meta.ended_at"),
+    status,
+    started_at: startedAt,
+    ended_at: endedAt,
+    remaining_balance_usd:
+      optionalNumber(meta.remaining_balance_usd, "run_meta.remaining_balance_usd") ??
+      optionalNumber(fallbackBalance, "remaining_balance_usd"),
     config_json: configJson,
   };
 }
 
+function normalizeRunStatus(value: unknown): RunStatus | null {
+  const raw = optionalString(value, "run_meta.status", 32);
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  const alias = RUN_STATUS_ALIASES[lower];
+  if (alias) return alias;
+  if (RUN_STATUSES.has(lower)) return lower as RunStatus;
+  throw new HttpError(400, `run_meta.status must be one of ${RUN_STATUS_HINT} (got "${raw}")`);
+}
+
 function normalizePoint(input: unknown, index: number, now: number): NormalizedPoint {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+  if (!isPlainObject(input)) {
     throw new HttpError(400, `points[${index}] must be an object`);
   }
-  const point = input as Record<string, unknown>;
+  const point = input;
 
   const step = requiredInt(point.step, `points[${index}].step`);
   if (step < 0) {
@@ -509,10 +574,23 @@ function normalizePoint(input: unknown, index: number, now: number): NormalizedP
     );
   }
 
-  const metricValue =
-    typeof point.metric_value === "number" ? point.metric_value : Number(point.metric_value);
+  // Canonical contract uses `value`; `metric_value` remains supported. Prefer the
+  // legacy name when both are present so old clients keep their exact semantics.
+  const rawValue =
+    point.metric_value !== undefined && point.metric_value !== null && point.metric_value !== ""
+      ? point.metric_value
+      : point.value;
+  if (
+    rawValue === undefined ||
+    rawValue === null ||
+    rawValue === "" ||
+    typeof rawValue === "boolean"
+  ) {
+    throw new HttpError(400, `points[${index}].value (or metric_value) must be a finite number`);
+  }
+  const metricValue = typeof rawValue === "number" ? rawValue : Number(rawValue);
   if (!Number.isFinite(metricValue)) {
-    throw new HttpError(400, `points[${index}].metric_value must be a finite number`);
+    throw new HttpError(400, `points[${index}].value (or metric_value) must be a finite number`);
   }
 
   let split: string | null = null;
@@ -527,17 +605,24 @@ function normalizePoint(input: unknown, index: number, now: number): NormalizedP
   }
 
   const epoch =
-    point.epoch === undefined || point.epoch === null
+    point.epoch === undefined || point.epoch === null || point.epoch === ""
       ? null
       : requiredInt(point.epoch, `points[${index}].epoch`);
+  if (epoch !== null && epoch < 0) {
+    throw new HttpError(400, `points[${index}].epoch must be zero or positive`);
+  }
+
+  // Canonical contract uses `ts`; `timestamp` remains supported.
+  const rawTimestamp =
+    point.ts !== undefined && point.ts !== null && point.ts !== "" ? point.ts : point.timestamp;
   const timestamp =
-    point.timestamp === undefined || point.timestamp === null
+    rawTimestamp === undefined || rawTimestamp === null || rawTimestamp === ""
       ? now
-      : requiredInt(point.timestamp, `points[${index}].timestamp`);
-  if (timestamp <= 0) {
+      : requiredInt(rawTimestamp, `points[${index}].ts (or timestamp)`);
+  if (timestamp <= 0 || timestamp > MAX_TIMESTAMP_MS) {
     throw new HttpError(
       400,
-      `points[${index}].timestamp must be a positive epoch timestamp in milliseconds`,
+      `points[${index}].ts must be a positive epoch timestamp in milliseconds`,
     );
   }
 
@@ -549,6 +634,29 @@ function normalizePoint(input: unknown, index: number, now: number): NormalizedP
     metric_value: metricValue,
     timestamp,
   };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function optionalNumber(value: unknown, field: string): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value === "boolean") {
+    throw new HttpError(400, `${field} must be a finite number`);
+  }
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(parsed)) {
+    throw new HttpError(400, `${field} must be a finite number`);
+  }
+  return parsed;
+}
+
+/** Parses the optional ISO-8601 `run_meta.timestamp`; malformed values are ignored. */
+function parseIsoTimestamp(value: unknown): number | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 
